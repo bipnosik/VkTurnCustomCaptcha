@@ -10,14 +10,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/bschaatsbergen/dnsdialer"
-	"github.com/cbeuw/connutil"
-	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
-	"github.com/pion/logging"
-	"github.com/pion/turn/v5"
 	"io"
 	"log"
 	"net"
@@ -29,11 +21,25 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/bschaatsbergen/dnsdialer"
+	"github.com/cbeuw/connutil"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/pion/dtls/v3"
+	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
+	"github.com/pion/logging"
+	"github.com/pion/turn/v5"
 )
 
 type getCredsFunc func(string) (string, string, string, error)
 
+var credsMutex sync.Mutex
+
 func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, error) {
+
+	credsMutex.Lock()
+	defer credsMutex.Unlock()
 
 	doRequest := func(data string, url string) (resp map[string]interface{}, err error) {
 
@@ -78,6 +84,80 @@ func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, 
 		return resp, nil
 	}
 
+	// --- НОВАЯ ФУНКЦИЯ-ОБЕРТКА ДЛЯ ОБРАБОТКИ КАПЧИ ---
+	doRequestWithCaptcha := func(baseData string, url string) (map[string]interface{}, error) {
+		currentData := baseData
+		for {
+			resp, err := doRequest(currentData, url)
+			if err != nil {
+				return nil, err
+			}
+
+			// Проверяем, вернул ли сервер объект "error" вместо данных
+			if errObj, ok := resp["error"].(map[string]interface{}); ok {
+				errCode := errObj["error_code"]
+
+				isCaptcha := false
+				if code, ok := errCode.(float64); ok && code == 14 {
+					isCaptcha = true
+				} else if codeStr, ok := errCode.(string); ok && codeStr == "14" {
+					isCaptcha = true
+				}
+
+				if isCaptcha {
+					// Проверяем наличие новой Smart Captcha (переход по redirect_uri)
+					if redirectUri, ok := errObj["redirect_uri"].(string); ok && redirectUri != "" {
+						fmt.Fprintf(os.Stderr, "\n=======================================================\n")
+						fmt.Fprintf(os.Stderr, "[ВНИМАНИЕ] ВК требует прохождения новой Smart-капчи!\n")
+						fmt.Fprintf(os.Stderr, "1. Откройте эту ссылку в браузере:\n%v\n\n", redirectUri)
+						fmt.Fprintf(os.Stderr, "2. Пройдите капчу. После успешного прохождения вас перенаправит на другую страницу.\n")
+						fmt.Fprintf(os.Stderr, "3. Скопируйте параметр 'success_token' из адресной строки (или вставьте всю новую ссылку целиком) и нажмите Enter:\n> ")
+
+						var userInput string
+						fmt.Scanln(&userInput)
+						fmt.Fprintf(os.Stderr, "=======================================================\n\n")
+
+						// Парсим success_token, если юзер вставил ссылку целиком
+						successToken := userInput
+						if strings.Contains(userInput, "success_token=") {
+							parts := strings.Split(userInput, "success_token=")
+							if len(parts) > 1 {
+								successToken = strings.Split(parts[1], "&")[0]
+							}
+						}
+
+						// Отправляем запрос с новым токеном успеха
+						currentData = baseData + fmt.Sprintf("&success_token=%s", strings.TrimSpace(successToken))
+						continue
+					}
+
+					// Fallback для старой капчи (на случай, если ВК где-то ее еще отдает)
+					captchaImg := errObj["captcha_img"]
+					captchaSid := errObj["captcha_sid"]
+
+					fmt.Fprintf(os.Stderr, "\n=======================================================\n")
+					fmt.Fprintf(os.Stderr, "[ВНИМАНИЕ] ВКонтакте запросил старую капчу!\n")
+					fmt.Fprintf(os.Stderr, "1. Откройте эту ссылку в браузере:\n%v\n\n", captchaImg)
+					fmt.Fprintf(os.Stderr, "2. Введите символы с картинки и нажмите Enter: ")
+
+					var captchaKey string
+					fmt.Scanln(&captchaKey)
+					fmt.Fprintf(os.Stderr, "=======================================================\n\n")
+
+					currentData = baseData + fmt.Sprintf("&captcha_sid=%v&captcha_key=%s", captchaSid, strings.TrimSpace(captchaKey))
+					continue
+				}
+
+				// Если это другая ошибка
+				return nil, fmt.Errorf("VK API Error: %v", errObj)
+			}
+
+			// Если ошибок нет, возвращаем успешный ответ
+			return resp, nil
+		}
+	}
+	// -------------------------------------------------
+
 	var resp map[string]interface{}
 	defer func() {
 		if r := recover(); r != nil {
@@ -88,7 +168,7 @@ func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, 
 	data := "client_id=6287487&token_type=messages&client_secret=QbYic1K3lEV5kTGiqlq2&version=1&app_id=6287487"
 	url := "https://login.vk.ru/?act=get_anonym_token"
 
-	resp, err := doRequest(data, url)
+	resp, err := doRequestWithCaptcha(data, url)
 	if err != nil {
 		return "", "", "", fmt.Errorf("request error:%s", err)
 	}
@@ -98,7 +178,7 @@ func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, 
 	data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=123&access_token=%s", link, token1)
 	url = "https://api.vk.ru/method/calls.getAnonymousToken?v=5.274&client_id=6287487"
 
-	resp, err = doRequest(data, url)
+	resp, err = doRequestWithCaptcha(data, url)
 	if err != nil {
 		return "", "", "", fmt.Errorf("request error:%s", err)
 	}
@@ -108,7 +188,7 @@ func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, 
 	data = fmt.Sprintf("%s%s%s", "session_data=%7B%22version%22%3A2%2C%22device_id%22%3A%22", uuid.New(), "%22%2C%22client_version%22%3A1.1%2C%22client_type%22%3A%22SDK_JS%22%7D&method=auth.anonymLogin&format=JSON&application_key=CGMMEJLGDIHBABABA")
 	url = "https://calls.okcdn.ru/fb.do"
 
-	resp, err = doRequest(data, url)
+	resp, err = doRequestWithCaptcha(data, url)
 	if err != nil {
 		return "", "", "", fmt.Errorf("request error:%s", err)
 	}
@@ -118,14 +198,23 @@ func getVkCreds(link string, dialer *dnsdialer.Dialer) (string, string, string, 
 	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", link, token2, token3)
 	url = "https://calls.okcdn.ru/fb.do"
 
-	resp, err = doRequest(data, url)
+	resp, err = doRequestWithCaptcha(data, url)
 	if err != nil {
 		return "", "", "", fmt.Errorf("request error:%s", err)
 	}
 
 	user := resp["turn_server"].(map[string]interface{})["username"].(string)
 	pass := resp["turn_server"].(map[string]interface{})["credential"].(string)
-	turn := resp["turn_server"].(map[string]interface{})["urls"].([]interface{})[0].(string)
+
+	// API ВК теперь возвращает массив URL, а не строку.
+	// Приводим интерфейс к []interface{}
+	urlsList := resp["turn_server"].(map[string]interface{})["urls"].([]interface{})
+	if len(urlsList) == 0 {
+		return "", "", "", fmt.Errorf("TURN server returned empty URLs list")
+	}
+
+	// Берем первый сервер из списка
+	turn := urlsList[0].(string)
 
 	clean := strings.Split(turn, "?")[0]
 	address := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
@@ -437,7 +526,7 @@ func dtlsFunc(ctx context.Context, conn net.PacketConn, peer *net.UDPAddr) (net.
 		CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 		ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 	}
-	ctx1, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx1, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	dtlsConn, err := dtls.Client(conn, peer, config)
 	if err != nil {
